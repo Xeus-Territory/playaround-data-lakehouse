@@ -1,0 +1,4 @@
+.vscode
+notebooks/**
+spark-warehouse/**
+warehouse/**

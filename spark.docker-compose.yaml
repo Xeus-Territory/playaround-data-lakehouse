@@ -1,0 +1,142 @@
+services:
+  minio:
+    # 1. RELEASE.2025-09-07T16-13-09Z (Latest)
+    # 2. RELEASE.2024-10-13T13-34-11Z (Great UI Version)
+    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: dummy-region
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+      MINIO_DOMAIN: minio
+    networks:
+      lakehouse_net:
+        aliases:
+          - warehouse.minio
+    volumes:
+          - minio_data:/data
+    ports:
+      - "9001:9001"
+      - "9000:9000"
+    command: ["server", "/data", "--console-address", ":9001"]
+
+  minio-client:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    networks:
+      - lakehouse_net
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: dummy-region
+    entrypoint: >
+      /bin/sh -c "
+      until (mc alias set minio http://minio:9000 admin password) do echo '...waiting...' && sleep 1; done;
+      mc rm -r --force minio/warehouse;
+      mc mb minio/warehouse;
+      mc anonymous set private minio/warehouse;
+      tail -f /dev/null
+      "
+
+  polaris:
+    # 1. 1.2.0-incubating (Latest)
+    # 2. 1.1.0-incubating
+    image: apache/polaris:1.2.0-incubating
+    hostname: polaris
+    ports:
+      - "8181:8181" # Polaris REST Catalog API
+      - "8182:8182" # Polaris Management UI (if available/configured)
+    environment:
+      # These environment variables configure Polaris to use MinIO as its storage backend
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1 # Or any region, as it's local MinIO
+      AWS_ENDPOINT_URL_S3: http://minio:9000 # Point to MinIO's S3 API endpoint
+      AWS_ENDPOINT_URL_STS: http://minio:9000 # Needed for some authentication flows
+      polaris.features.DROP_WITH_PURGE_ENABLED: true # allow dropping tables from the SQL client
+      polaris.realm-context.realms: polaris
+      polaris.persistence.type: relational-jdbc
+      QUARKUS_DATASOURCE_DB_KIND: postgresql
+      QUARKUS_DATASOURCE_USERNAME: postgres
+      QUARKUS_DATASOURCE_PASSWORD: postgres
+      quarkus.datasource.jdbc.url: jdbc:postgresql://db:5432/polaris
+    depends_on:
+      minio:
+        condition: service_started
+      db:
+        condition: service_healthy
+      # # Only use for first time to bootstrap polaris with JDBC
+      # polaris-bootstrap:
+      #   condition: service_completed_successfully
+
+    networks:
+      - lakehouse_net
+
+  # Spark container with Iceberg dependencies and PySpark enabled (Optional)
+  spark-iceberg:
+    # Using a pre-built image from Tabulario (commonly used for quickstarts)
+    image: tabulario/spark-iceberg:latest
+    environment:
+      # Spark configuration for Iceberg catalog and S3 access
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
+      # # Point Spark to MinIO for data access
+      SPARK_CONF_DIR: /opt/spark/conf # Path for spark-defaults.conf
+    volumes:
+      - ./warehouse:/home/iceberg/warehouse # Mount a local volume for Spark's warehouse location (Mirrors MinIO structure)
+      - ./notebooks:/home/iceberg/notebooks # For Jupyter notebooks if you add a Jupyter layer
+      - ./spark-config:/opt/spark/conf # Mount local Spark config
+    ports:
+      - "8080:8080" # Spark Master UI (optional, often changes based on Spark setup)
+      - "4040:4040" # Spark UI for applications (optional)
+      - "8888:8888"
+    depends_on:
+      - minio
+      - polaris
+    networks:
+      - lakehouse_net
+  
+  db:
+    image: postgres:14-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: polaris
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - lakehouse_net
+
+  polaris-bootstrap:
+    image: apache/polaris-admin-tool:latest
+    environment:
+      POLARIS_PERSISTENCE_TYPE: relational-jdbc
+      QUARKUS_DATASOURCE_JDBC_URL: jdbc:postgresql://db:5432/polaris
+      QUARKUS_DATASOURCE_USERNAME: postgres
+      QUARKUS_DATASOURCE_PASSWORD: postgres
+    command:
+      - "bootstrap"
+      - "--schema-version=3"
+      - "--realm=polaris"
+      - "--credential=polaris,root,secret"
+    depends_on:
+      - db
+    networks:
+      - lakehouse_net
+
+volumes:
+  postgres_data:
+  minio_data:
+
+networks:
+  lakehouse_net:
+    name: local-iceberg-lakehouse-network
